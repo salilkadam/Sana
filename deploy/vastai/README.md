@@ -118,14 +118,54 @@ explicit that very long autoregressive rollouts slowly lose scene consistency,
 and that this is a property of the stage-1 backbone which quantization does not
 change. An interactive session that runs for minutes is exactly the worst case.
 
-### Building the loop
+### Running the interactive harness
 
-The missing piece is late-bound poses. `streaming_pipeline.py` already exposes
-`decoded_chunk_callback` and `progress_callback` hooks for getting frames out
-per chunk; the input side needs the camera tensor made writable between chunks,
-driven by `CameraPoseIntegrator`. The upstream
-[Reactor demo](https://sana-wm.reactor.inc/) is interactive, so this has been
-built — just not in this repository.
+`inference_video_scripts/wm/interactive_sana_wm.py` implements the loop. It is
+the streaming pipeline with the trajectory unbound: each chunk's poses are
+integrated from the keys held at the moment that chunk starts sampling, and
+decoded chunks are pushed to a browser as MJPEG.
+
+**Rent with a published port** — Vast only maps ports requested at creation
+time, so this cannot be added to a running instance:
+
+```bash
+./deploy/vastai/provision.sh create --auto --profile h100 --open-port 8080
+```
+
+Then on the instance:
+
+```bash
+cd /workspace/Sana && conda activate sana
+python inference_video_scripts/wm/interactive_sana_wm.py \
+  --image      asset/sana_wm/demo_0.png \
+  --prompt     asset/sana_wm/demo_0.txt \
+  --num_frames 961 \
+  --port       8080 \
+  --refiner_kv_max_frames 2 \
+  --output_dir results/interactive \
+  --save_poses results/interactive/session.npy
+```
+
+Open `http://<instance-host>:8080/` and hold W/A/S/D, I/K, J/L. The page shows
+which controls are held plus a live frame/chunk counter. The session also writes
+a normal MP4, and `--save_poses` records the trajectory you drove so the exact
+session can be replayed deterministically through the offline CLI with
+`--camera`.
+
+Session length is fixed at start (`--num_frames`) because the latent buffer is
+preallocated — an interactive session is bounded, not open-ended. 961 frames is
+about 60 s.
+
+**How it works.** `generate_streaming` gained one optional argument,
+`chunk_camera_hook`, called immediately before each stage-1 chunk with that
+chunk's latent bounds and the resident `camera_conditions` / `chunk_plucker`
+tensors. `interactive/live_camera.py` integrates held keys through
+`CameraPoseIntegrator` and writes the window in place. Two subtleties it handles:
+poses are relativised to *session* frame 0 (re-relativising per window would
+reset the world origin every chunk), and a latent frame's plucker covers the
+eight *preceding* pixel frames, so producing latent frames through `end_f`
+requires poses integrated through `(end_f - 1) * 8`. With the hook unset the
+offline path is byte-for-byte unchanged.
 
 ---
 

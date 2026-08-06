@@ -5,6 +5,7 @@
 #   ./deploy/vastai/provision.sh search                 # list matching offers
 #   ./deploy/vastai/provision.sh create <OFFER_ID>      # rent + bootstrap
 #   ./deploy/vastai/provision.sh create --auto          # rent the cheapest match
+#   ./deploy/vastai/provision.sh create --auto --open-port 8080   # + interactive preview
 #   ./deploy/vastai/provision.sh status <INSTANCE_ID>   # state + ssh command
 #   ./deploy/vastai/provision.sh logs <INSTANCE_ID>     # bootstrap log
 #   ./deploy/vastai/provision.sh destroy <INSTANCE_ID>  # stop billing
@@ -34,8 +35,9 @@ ASSUME_YES=0
 AUTO=0
 EXTRA_QUERY=""
 LIMIT=15
+OPEN_PORT="${SANA_VAST_OPEN_PORT:-}"
 
-usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # --- GPU profiles ------------------------------------------------------------
 # Peak VRAM for the streaming pipeline is 47.3 GB at bf16 and 29.4 GB at fp4
@@ -70,6 +72,7 @@ while [ $# -gt 0 ]; do
         --label)            LABEL="$2"; shift 2 ;;
         --query)            EXTRA_QUERY="$2"; shift 2 ;;
         --limit)            LIMIT="$2"; shift 2 ;;
+        --open-port)        OPEN_PORT="$2"; shift 2 ;;
         --auto)             AUTO=1; shift ;;
         --yes|-y)           ASSUME_YES=1; shift ;;
         -h|--help)          usage; exit 0 ;;
@@ -114,6 +117,12 @@ case "$CMD" in
 
         ENV_ARGS="-e SANA_REPO_URL=${SANA_REPO_URL} -e SANA_REPO_REF=${SANA_REPO_REF} -e SANA_PIPELINE=${SANA_PIPELINE} -e SANA_WORKDIR=/workspace"
         [ -n "${HF_TOKEN:-}" ] && ENV_ARGS="${ENV_ARGS} -e HF_TOKEN=${HF_TOKEN}"
+        # Interactive mode serves its preview over HTTP, which needs a published
+        # port. Vast only maps ports requested at creation time, so this cannot
+        # be added later without re-renting.
+        if [ -n "$OPEN_PORT" ]; then
+            ENV_ARGS="${ENV_ARGS} -p ${OPEN_PORT}:${OPEN_PORT}"
+        fi
 
         echo "[vast] renting offer ${OFFER_ID}: image=${IMAGE} disk=${DISK_GB}GB pipeline=${SANA_PIPELINE}"
         RESULT="$(vast create instance "$OFFER_ID" \
