@@ -54,6 +54,81 @@ avoid downloading the refiner at all.
 
 ---
 
+## Interactive use (world model, not offline video)
+
+If the goal is a *steerable* world model — feed actions in a loop, get frames
+back — read this before choosing a GPU. The conclusions differ from the
+offline-video case.
+
+**What the repo supports today.** Both CLIs take the entire trajectory up
+front: `--action` is rolled out to an `(F+1, 4, 4)` array, or `--camera` loads
+one from `.npy`, and generation starts only once the whole path is known. There
+is no live-input loop in this repo.
+
+**What the architecture supports.** The model never looks ahead. In
+`diffusion/scheduler/self_forcing_flow_euler_sampler.py`, `_inject_sliced_extras`
+slices `camera_conditions` and `chunk_plucker` to `[end_f - num_chunk_frames,
+end_f)` on every model call, so chunk *N* only ever reads its own poses. The
+full array is precomputed for convenience, not necessity — writing chunk *N*'s
+poses just before chunk *N* is sampled requires no model change.
+`camera_control.py` already provides the live half: `CameraPoseIntegrator.step()`
+is a stateful per-frame integrator and `controls_to_target_velocity()` maps a set
+of currently-held keys to a velocity. That is a game loop with the input end
+missing.
+
+**The latency floor, which is the real constraint.** It is set by chunking, not
+by GPU speed:
+
+| Quantity | Value | Source |
+|---|---|---|
+| Stage-1 chunk | 3 latent frames | `--num_frame_per_block`, must match checkpoint `chunk_size` |
+| VAE temporal stride | 8 | `vae_stride: [8, 32, 32]` |
+| Pixel frames per chunk | 24 | 3 × 8 |
+| **Video per chunk @ 16 fps** | **1.5 s** | |
+| Pipeline stages | 3 (stage-1 → refiner → causal VAE) | overlapped on 3 CUDA streams |
+| **Action → visible frame** | **~4.5 s** | a chunk must clear all three stages |
+
+So you commit **1.5 s of motion at a time** and see the result **~4.5 s later**.
+That is steerable generation, not a playable world. Neither number is tunable
+away: `chunk_size` is baked into the checkpoint. Budget the trial around
+"does it *follow* control" rather than "does it *feel* responsive".
+
+**Throughput ≥ 1× realtime becomes mandatory.** For offline rendering,
+sub-realtime just means waiting longer. In a loop it is fatal — generation falls
+behind wall-clock permanently and latency grows without bound. This inverts the
+cheap-GPU advice:
+
+> ⚠️ **Do not use the `5090` / fp4 path for an interactive trial.** Quantization
+> here is a *memory* optimization, not a speed one — on GB200 fp4 measures
+> **1.16×** against bf16's **1.27×**, i.e. slower. It exists to fit 47 GB of
+> model onto a 32 GB card. A 5090 has far less compute than the GB200/B200 those
+> figures were measured on, so expect to land below 1× realtime.
+
+Pick from the bf16 column instead, and note that a tighter KV window is *more*
+attractive here than offline — it buys realtime margin, and its cost (temporal
+flicker) matters less when you are testing control response than when rendering:
+
+| Config | Peak VRAM | H100 | GB200 |
+|---|---:|---:|---:|
+| bf16, `--refiner_kv_max_frames 11` (default) | 47.3 GB | 1.09× | 1.27× |
+| bf16, `--refiner_kv_max_frames 2` | 37.4 GB | **1.26×** | **1.57×** |
+
+**The fidelity risk over a long session is drift, not precision.** The docs are
+explicit that very long autoregressive rollouts slowly lose scene consistency,
+and that this is a property of the stage-1 backbone which quantization does not
+change. An interactive session that runs for minutes is exactly the worst case.
+
+### Building the loop
+
+The missing piece is late-bound poses. `streaming_pipeline.py` already exposes
+`decoded_chunk_callback` and `progress_callback` hooks for getting frames out
+per chunk; the input side needs the camera tensor made writable between chunks,
+driven by `CameraPoseIntegrator`. The upstream
+[Reactor demo](https://sana-wm.reactor.inc/) is interactive, so this has been
+built — just not in this repository.
+
+---
+
 ## Machine sizing on Vast.ai
 
 | Profile | GPU | Precision that fits | Notes |
@@ -61,7 +136,7 @@ avoid downloading the refiner at all.
 | `h100` *(default)* | H100 SXM/PCIe/NVL 80 GB | bf16, fp8 | best price/perf; the reference config |
 | `h200` | H200 141 GB | bf16, fp8 | headroom for bidirectional without offload |
 | `b200` | B200 / RTX PRO 6000 | bf16, fp8, **fp4** | fastest; fp4 needs Blackwell |
-| `5090` | RTX 5090 32 GB | **fp4 only** (29.4 GB) | cheapest viable box, Blackwell so fp4 works |
+| `5090` | RTX 5090 32 GB | **fp4 only** (29.4 GB) | cheapest box for *offline* renders; **too slow for interactive** — see above |
 | `a100` | A100 80 GB | bf16 only | Ampere has no fp8/fp4; works but slower |
 
 Non-negotiables the provisioning query enforces:
