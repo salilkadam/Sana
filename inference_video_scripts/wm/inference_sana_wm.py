@@ -1739,6 +1739,7 @@ class SanaWMPipeline:
         sample_frame_stride: int = 0,
         decoded_chunk_callback=None,
         progress_callback: Callable[[dict[str, object]], None] | None = None,
+        chunk_camera_hook: Callable[[int, int, int, dict[str, torch.Tensor]], None] | None = None,
     ) -> dict[str, object]:
         """Chunk-pipelined interactive generation.
 
@@ -1752,6 +1753,19 @@ class SanaWMPipeline:
 
         Returns a dict with ``output_path``, ``n_pixel_frames``, and ``c2w``
         aligned with the emitted frames (first frame dropped).
+
+        ``chunk_camera_hook`` enables *late-bound* camera conditioning for
+        interactive use. It is called as
+        ``hook(chunk_idx, start_f, end_f, tensors)`` immediately before each
+        stage-1 chunk is sampled, where ``start_f``/``end_f`` are the chunk's
+        latent-frame bounds and ``tensors`` maps ``"camera_conditions"`` and
+        ``"chunk_plucker"`` to the resident tensors the sampler reads. Writing
+        into those tensors in place before returning changes the poses this
+        chunk is generated with. This is sound because the model never looks
+        ahead: ``_inject_sliced_extras`` slices both tensors to
+        ``[end_f - num_chunk_frames, end_f)`` on every forward pass, so a chunk
+        only ever reads its own window. Leave it ``None`` (the default) for the
+        normal fully-precomputed path — the hook then costs nothing.
         """
         from diffusion.model.ltx2 import CausalVaeStreamingDecoder
         from diffusion.refiner.diffusers_ltx2_refiner import (
@@ -1916,6 +1930,24 @@ class SanaWMPipeline:
             generator=generator,
             denoising_step_list=params.denoising_step_list,
         )
+        if chunk_camera_hook is not None:
+            # Interpose so the hook runs *before* each chunk is sampled: pulling
+            # from a generator is what executes the chunk, so the write has to
+            # happen ahead of the ``next()`` call, not after the yield.
+            live_tensors = {
+                "camera_conditions": model_kwargs["camera_conditions"],
+                "chunk_plucker": model_kwargs["chunk_plucker"],
+            }
+
+            def _late_bound_chunks(inner, bounds):
+                for idx in range(len(bounds) - 1):
+                    chunk_camera_hook(idx, int(bounds[idx]), int(bounds[idx + 1]), live_tensors)
+                    try:
+                        yield next(inner)
+                    except StopIteration:
+                        return
+
+            stage1_iter = _late_bound_chunks(stage1_iter, stage1_chunk_indices)
 
         _progress("moving refiner and stage-1 models to GPU")
         self.refiner.move_video_modules(self.device)
