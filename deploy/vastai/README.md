@@ -6,15 +6,51 @@ different hardware needs, so pick one before you rent anything.
 
 | | **Streaming** (`inference_sana_wm_streaming.py`) | **Bidirectional** (`inference_sana_wm.py`) |
 |---|---|---|
-| How it works | chunk-causal distilled stage-1 + chunk-causal refiner + causal VAE, written progressively to MP4 | full-sequence stage-1 + sink-bidirectional LTX-2 refiner |
+| How it works | chunk-causal 4-step distilled stage-1 + chunk-causal refiner (sliding KV window) + causal VAE, written progressively to MP4 | full-sequence stage-1 (60 steps, cfg 5.0) + sink-bidirectional LTX-2 refiner |
 | Peak VRAM | **47.3 GB** bf16 · 35.4 GB fp8 · **29.4 GB fp4** | higher; needs `--offload_vae --offload_refiner` on 80 GB |
-| Weights to download | ~75 GB | ~96 GB (10 GB DiT + 2 GB VAE + 38 GB refiner + 46 GB Gemma) |
-| Speed | ~0.93–1.09× realtime on one H100 | slower, two-stage |
-| Best for | watching output as it generates, cheapest viable box | maximum quality, the 80-scene benchmark |
+| Quantization | fp8 (Hopper+) / fp4 (Blackwell) supported | **none** — `--stage1_precision` / `--refiner_precision` are streaming-only |
+| Weights on disk | ~112 GB | ~113 GB |
+| Speed | ~0.93–1.09× realtime on one H100 | slower, two full passes |
+| Output | progressive MP4 you can watch mid-generation | written once, at the end |
+| Best for | lowest GPU cost per hour, live preview | maximum quality, the 80-scene benchmark |
 
-**Recommendation: start with streaming on a single H100 80 GB.** It is the path
-the repo tunes hardest (torch.compile defaults are baked in) and the one that
-fits on a single GPU without offload gymnastics.
+> **Disk is not the axis that separates these.** Both pipelines land within a
+> gigabyte of each other (measured from the HF repos, not estimated — the
+> streaming `sana_dit/model.pt` is a 32 GB full checkpoint, which cancels out
+> the smaller VAE and text encoder). **What you save money on is VRAM**, because
+> VRAM picks the GPU and the GPU picks the hourly rate.
+
+Per-pipeline breakdown, decimal GB, as published:
+
+| Streaming | GB | | Bidirectional | GB |
+|---|---:|---|---|---:|
+| `sana_dit/model.pt` | 31.9 | | `dit/…safetensors` | 10.7 |
+| `refiner_diffusers/transformer` | 37.8 | | `refiner/transformer` | 37.8 |
+| `refiner_diffusers/connectors` | 2.9 | | `refiner/connectors` | 2.9 |
+| `gemma3_12b` (refiner text enc.) | 24.4 | | `refiner/text_encoder` | 48.7 |
+| `ltx2_causal_vae` | 4.9 | | `vae` | 2.4 |
+| `gemma-2-2b-it` (stage-1 text enc.) | 10.5 | | `gemma-2-2b-it` | 10.5 |
+| **total** | **112.3** | | **total** | **113.0** |
+
+**Recommendation: start with streaming.** On an H100 80 GB at bf16 it is the
+path the repo tunes hardest (torch.compile defaults are baked in). If hourly
+cost matters more than fidelity, the same pipeline at fp4 fits a 32 GB RTX 5090.
+
+### The genuinely small variant: `--no_refiner`
+
+If you only need to see stage-1 output — iterating on prompts, camera paths, or
+action strings — skip stage 2 entirely:
+
+```bash
+sana-wm bidirectional --no_refiner ...    # decodes stage-1 latents with the Sana VAE
+```
+
+That drops the 37.8 GB refiner *and* the 48.7 GB refiner text encoder, leaving
+**~23.6 GB** of weights and a much smaller VRAM footprint. The docs describe the
+result as "fast, lower-quality debugging" and warn it can show severe artifacts —
+it is an iteration tool, not a way to produce final renders cheaply. Set
+`SANA_PIPELINE=none` on the instance and fetch only what you need if you want to
+avoid downloading the refiner at all.
 
 ---
 
@@ -33,9 +69,9 @@ Non-negotiables the provisioning query enforces:
 - **`cuda_vers >= 12.8`** — `environment_setup.sh` installs the torch cu128
   wheels (`torch==2.9.1`) and a matching CUDA 12.8 toolkit for building
   flash-attn and Transformer Engine.
-- **`disk_space >= 350 GB`** — weights alone are 75–96 GB, and the conda env
-  with the CUDA toolkit and build artefacts is another ~30 GB. Vast disk is
-  billed by the GB-hour and is cheap; running out mid-download is not.
+- **`disk_space >= 350 GB`** — weights are ~112 GB for either pipeline, and the
+  conda env with the CUDA toolkit and build artefacts is another ~30 GB. Vast
+  disk is billed by the GB-hour and is cheap; running out mid-download is not.
 - **`inet_down >= 300 Mb/s`** — at 100 Mb/s the weight download alone is over
   two hours of paid GPU time.
 - **`direct_port_count >= 2`** — required for `--direct` (fast SSH).

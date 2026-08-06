@@ -19,15 +19,19 @@ import os
 import sys
 import time
 
-# Repo -> (allow_patterns, approximate download size in GB). Sizes come from the
-# HF layout table in docs/sana_wm.md and are only used for the log line.
+# Repo -> (allow_patterns, download size in decimal GB). Sizes are summed from
+# the actual HF repo listings, not the docs table, and are only used for logging.
+# Note the two pipelines are the same size to within a gigabyte: streaming's
+# 31.9 GB sana_dit/model.pt offsets its smaller text encoder and VAE.
 BIDIRECTIONAL = [
-    ("Efficient-Large-Model/SANA-WM_bidirectional", None, 96),
-    ("Efficient-Large-Model/gemma-2-2b-it", None, 6),
+    ("Efficient-Large-Model/SANA-WM_bidirectional", None, 102),
+    # This repo ships the 2B weights twice (a single-file .safetensors and a
+    # 2-shard copy); we fetch both rather than guess which the loader resolves.
+    ("Efficient-Large-Model/gemma-2-2b-it", None, 11),
 ]
 STREAMING = [
-    ("Efficient-Large-Model/SANA-WM_streaming", None, 75),
-    ("Efficient-Large-Model/gemma-2-2b-it", None, 6),
+    ("Efficient-Large-Model/SANA-WM_streaming", None, 102),
+    ("Efficient-Large-Model/gemma-2-2b-it", None, 11),
 ]
 PIPELINES = {
     "streaming": STREAMING,
