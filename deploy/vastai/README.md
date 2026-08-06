@@ -1,0 +1,224 @@
+# Running SANA-WM on Vast.ai
+
+SANA-WM is the 2.6B world model in this repo: 720p, minute-scale video with
+6-DoF camera control. It ships two inference pipelines and they have very
+different hardware needs, so pick one before you rent anything.
+
+| | **Streaming** (`inference_sana_wm_streaming.py`) | **Bidirectional** (`inference_sana_wm.py`) |
+|---|---|---|
+| How it works | chunk-causal distilled stage-1 + chunk-causal refiner + causal VAE, written progressively to MP4 | full-sequence stage-1 + sink-bidirectional LTX-2 refiner |
+| Peak VRAM | **47.3 GB** bf16 · 35.4 GB fp8 · **29.4 GB fp4** | higher; needs `--offload_vae --offload_refiner` on 80 GB |
+| Weights to download | ~75 GB | ~96 GB (10 GB DiT + 2 GB VAE + 38 GB refiner + 46 GB Gemma) |
+| Speed | ~0.93–1.09× realtime on one H100 | slower, two-stage |
+| Best for | watching output as it generates, cheapest viable box | maximum quality, the 80-scene benchmark |
+
+**Recommendation: start with streaming on a single H100 80 GB.** It is the path
+the repo tunes hardest (torch.compile defaults are baked in) and the one that
+fits on a single GPU without offload gymnastics.
+
+---
+
+## Machine sizing on Vast.ai
+
+| Profile | GPU | Precision that fits | Notes |
+|---|---|---|---|
+| `h100` *(default)* | H100 SXM/PCIe/NVL 80 GB | bf16, fp8 | best price/perf; the reference config |
+| `h200` | H200 141 GB | bf16, fp8 | headroom for bidirectional without offload |
+| `b200` | B200 / RTX PRO 6000 | bf16, fp8, **fp4** | fastest; fp4 needs Blackwell |
+| `5090` | RTX 5090 32 GB | **fp4 only** (29.4 GB) | cheapest viable box, Blackwell so fp4 works |
+| `a100` | A100 80 GB | bf16 only | Ampere has no fp8/fp4; works but slower |
+
+Non-negotiables the provisioning query enforces:
+
+- **`cuda_vers >= 12.8`** — `environment_setup.sh` installs the torch cu128
+  wheels (`torch==2.9.1`) and a matching CUDA 12.8 toolkit for building
+  flash-attn and Transformer Engine.
+- **`disk_space >= 350 GB`** — weights alone are 75–96 GB, and the conda env
+  with the CUDA toolkit and build artefacts is another ~30 GB. Vast disk is
+  billed by the GB-hour and is cheap; running out mid-download is not.
+- **`inet_down >= 300 Mb/s`** — at 100 Mb/s the weight download alone is over
+  two hours of paid GPU time.
+- **`direct_port_count >= 2`** — required for `--direct` (fast SSH).
+- **RTX 4090 / L40S (24–48 GB) do not fit.** No Blackwell means no fp4, and
+  bf16 needs 47 GB.
+
+Rough cost: an H100 runs ~$2–3/hr on Vast; budget ~1.5 hr of setup (env build +
+download) before the first frame, so a first session lands around $5–10.
+
+---
+
+## Step 0 — your API key
+
+Get it from <https://cloud.vast.ai/manage-keys/>. The scripts here resolve it
+through `vast_api_key.sh`, which accepts any of these:
+
+```bash
+export VAST_API_KEY=...                                   # env var
+export VAST_API_KEY_FILE=/path/to/secret                  # file path
+./provision.sh search --key-file /run/secrets/vastai.json  # explicit location
+./provision.sh search --key-file vault://secret/vastai#api_key   # HashiCorp Vault CLI
+./provision.sh search --key-file op://Private/vast.ai/api_key    # 1Password CLI
+```
+
+Files may be plain text, dotenv (`VAST_API_KEY=...`), or JSON
+(`{"vast_api_key": "..."}`, also nested one level). The key is never printed —
+only a masked prefix. It is passed to the `vastai` CLI per-invocation and is
+**not** written into the instance or the onstart script.
+
+## Step 1 — install the CLI locally
+
+```bash
+pip install vastai
+```
+
+`provision.sh` installs it for you if it is missing.
+
+## Step 2 — find an offer
+
+```bash
+./deploy/vastai/provision.sh search --profile h100
+```
+
+This prints the cheapest matching machines. Add `--disk 500` or
+`--query 'geolocation in [US,CA]'` to narrow further. Note the offer `ID` in
+the first column.
+
+## Step 3 — rent and bootstrap
+
+```bash
+# explicit offer
+./deploy/vastai/provision.sh create 12345678 --pipeline streaming
+
+# or let it take the cheapest match
+./deploy/vastai/provision.sh create --auto --profile h100 --pipeline streaming
+```
+
+That creates the instance with `nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04`,
+350 GB of disk, direct SSH, and uploads `onstart.sh` as the startup script.
+On first boot the instance:
+
+1. installs OS deps (`ffmpeg`, `libgl1`, build tools — opencv and the MP4
+   writer both need them),
+2. installs Miniconda,
+3. clones this repo to `/workspace/Sana` and runs
+   `bash environment_setup.sh sana` (conda py3.11 + cuda-toolkit 12.8 + cu128
+   torch + mmcv + Pi3X + flash-attn + Transformer Engine),
+4. points `HF_HOME` at `/workspace/hf-cache` and pre-fetches the weights with
+   `prefetch_weights.py`,
+5. installs a `sana-wm` launcher on `PATH`.
+
+Budget **45–90 minutes**. flash-attn and Transformer Engine are compiled from
+source; `MAX_JOBS` is auto-capped against available RAM so the build does not
+get OOM-killed on a many-core, low-RAM host.
+
+To run against your own fork/branch instead of `NVlabs/Sana@main`:
+
+```bash
+./deploy/vastai/provision.sh create --auto \
+  --repo https://github.com/<you>/Sana.git --ref <branch>
+```
+
+## Step 4 — watch the bootstrap
+
+```bash
+./deploy/vastai/provision.sh status            # all instances
+./deploy/vastai/provision.sh status 987654     # one instance + ssh url
+./deploy/vastai/provision.sh logs 987654
+```
+
+Once SSH is up, the authoritative log is on the box:
+
+```bash
+ssh -p <port> root@<host> 'tail -f /var/log/onstart.log'
+```
+
+Bootstrap is done when `/workspace/.sana-bootstrap/ready` exists. It is
+idempotent — if the instance reboots, `onstart.sh` re-runs and skips completed
+stages via markers in that directory.
+
+## Step 5 — generate
+
+SSH in (`.bashrc` already activates the env and cds into the repo):
+
+```bash
+# streaming, ~15s clip, watch results/demo/demo_streaming.mp4 grow in place
+sana-wm streaming \
+  --image      asset/sana_wm/demo_0.png \
+  --prompt     asset/sana_wm/demo_0.txt \
+  --action     "w-80,dw-40,w-80,aw-40" \
+  --num_frames 241 \
+  --output_dir results/demo
+
+# ~60s clip
+sana-wm streaming ... --num_frames 961
+
+# on a 32 GB RTX 5090 — fp4 is mandatory there
+sana-wm streaming ... --stage1_precision fp4 --refiner_precision fp4
+
+# bidirectional (higher quality, needs offload on 80 GB)
+sana-wm bidirectional \
+  --image asset/sana_wm/demo_0.png --prompt asset/sana_wm/demo_0.txt \
+  --action "w-100,dw-60,w-100,aw-60" --num_frames 321 \
+  --offload_vae --offload_refiner --output_dir results/demo_bidi
+```
+
+The action DSL is `<keys>-<frames>` joined by commas: `w`/`s` forward/back,
+`a`/`d` yaw, `i`/`k` pitch, `j`/`l` strafe, `none-N` holds. Full argument
+reference is in [`docs/sana_wm.md`](../../docs/sana_wm.md).
+
+**First run is slow.** `torch.compile` in `max-autotune-no-cudagraphs` mode
+takes ~3 min cold and ~30 s with a warm cache; the cache amortises across runs
+that reuse the same shapes, so don't judge throughput on run one.
+
+## Step 6 — get the videos off the box, then kill it
+
+Vast instances are ephemeral — **destroying an instance deletes its disk.**
+
+```bash
+# from your laptop
+scp -P <port> root@<host>:/workspace/Sana/results/demo/*.mp4 .
+# or use vast's helper
+vastai copy 987654:/workspace/Sana/results ./results
+
+./deploy/vastai/provision.sh destroy 987654
+```
+
+You are billed for the GPU while the instance is *running* and for disk while it
+merely *exists*, so stopping is not the same as destroying. Destroy when done.
+
+### Keeping the 75–96 GB of weights between sessions
+
+Re-downloading every session is the main recurring cost. Two options:
+
+- **Vast volumes** — rent a volume once and mount it, then set
+  `HF_HOME` to the mount:
+  ```bash
+  vastai create instance <OFFER> --image ... --create-volume <VOLUME_ASK_ID> \
+      --volume-size 200 --mount-path /volume --env '-e HF_HOME=/volume/hf-cache'
+  ```
+- **Stop instead of destroy** — you keep paying for storage but skip both the
+  download and the env rebuild.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `no offers matched` | Your `--profile`/`--disk` combination is too strict. Try `--profile any80`, or lower `--disk`. |
+| `nvcc` version mismatch when building flash-attn | The host driver is older than CUDA 12.8. The `cuda_vers>=12.8` filter should prevent this; if you overrode the query, don't. |
+| Build killed with no message | OOM during flash-attn/TE compile. Re-run `bash environment_setup.sh sana` with `MAX_JOBS=2`, or `SANA_SKIP_TE=1` to skip Transformer Engine (you lose fp8/fp4, bf16 still works). |
+| `fp4 requires Transformer Engine` | TE build failed or was skipped. `pip install --no-build-isolation 'transformer_engine[pytorch]>=2.0'`, or fall back to `--stage1_precision bf16`. |
+| CUDA OOM at 47 GB on an 80 GB card | Something else is resident. Add `--offload_vae --offload_refiner --offload_text_encoder`, or drop to `--refiner_kv_max_frames 2` (costs temporal consistency — not for final renders). |
+| `ffmpeg was not found on PATH` | The OS-deps step didn't run. `apt-get install -y ffmpeg`. |
+| `no space left on device` mid-download | Disk is sized at rent time and cannot grow. Destroy and re-rent with a larger `--disk`. |
+| Env vars missing over SSH | Vast doesn't inherit onstart env into SSH sessions; `onstart.sh` appends them to `/etc/environment` — reconnect after bootstrap finishes. |
+
+## Files here
+
+| File | Purpose |
+|---|---|
+| `provision.sh` | search / create / status / logs / destroy against the Vast API |
+| `onstart.sh` | runs on the instance: OS deps, conda, repo, env, weights, launcher |
+| `prefetch_weights.py` | resumable `snapshot_download` of the SANA-WM repos |
+| `vast_api_key.sh` | resolves the API key from env, file, HashiCorp Vault, or 1Password |
