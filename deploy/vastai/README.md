@@ -65,13 +65,29 @@ Files may be plain text, dotenv (`VAST_API_KEY=...`), or JSON
 only a masked prefix. It is passed to the `vastai` CLI per-invocation and is
 **not** written into the instance or the onstart script.
 
-## Step 1 — install the CLI locally
+## Step 1 — install the CLI and register an SSH key
 
 ```bash
-pip install vastai
+pip install vastai            # provision.sh installs it for you if missing
 ```
 
-`provision.sh` installs it for you if it is missing.
+**Register your public key before renting anything.** Vast injects account SSH
+keys at container start; a key added afterwards does not reach an already-running
+instance without an explicit `vastai attach ssh`, and without a key you cannot
+get into the box at all:
+
+```bash
+vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)"
+vastai show ssh-keys
+```
+
+If you forget, recover with `vastai attach ssh <INSTANCE_ID> "$(cat ~/.ssh/id_ed25519.pub)"`
+rather than destroying and re-renting.
+
+> **Run this from a machine with direct internet access.** Some sandboxed or
+> proxied environments block `console.vast.ai`, and every command here talks to
+> it. If `search` fails with a proxy/CONNECT error rather than an auth error,
+> that is the network policy, not your key.
 
 ## Step 2 — find an offer
 
@@ -213,6 +229,8 @@ Re-downloading every session is the main recurring cost. Two options:
 | `ffmpeg was not found on PATH` | The OS-deps step didn't run. `apt-get install -y ffmpeg`. |
 | `no space left on device` mid-download | Disk is sized at rent time and cannot grow. Destroy and re-rent with a larger `--disk`. |
 | Env vars missing over SSH | Vast doesn't inherit onstart env into SSH sessions; `onstart.sh` appends them to `/etc/environment` — reconnect after bootstrap finishes. |
+| `Permission denied (publickey)` on SSH | No account SSH key at container start. `vastai attach ssh <INSTANCE_ID> "$(cat ~/.ssh/id_ed25519.pub)"` — no need to re-rent. |
+| Proxy / `CONNECT ... 403` from any `provision.sh` command | The machine you're running from cannot reach `console.vast.ai`. This is a local network policy, not an auth failure. |
 
 ## Files here
 
